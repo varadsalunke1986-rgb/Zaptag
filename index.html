@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>ZapTag AR</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-user-select:none;font-family:system-ui,sans-serif}
+body{background:#080b14;color:#fff;overflow:hidden;position:fixed;inset:0;touch-action:none}
+video,#fx{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#menu{position:fixed;inset:0;background:#080b14;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;z-index:5}
+h1{color:#2ff3ff;font-size:40px;letter-spacing:3px}
+button,input{font-size:17px;border-radius:12px;border:2px solid #2ff3ff;background:#111a2e;color:#fff;padding:12px 16px}
+input{text-transform:uppercase;text-align:center;width:180px}
+#menu button{width:260px}
+#hud{display:none}
+.bar{position:fixed;left:12px;right:12px;text-shadow:0 0 4px #000;font-weight:700}
+#top{top:12px}
+.meter{height:10px;background:#0008;border-radius:5px;margin:3px 0;overflow:hidden}
+.meter i{display:block;height:100%;width:100%}
+#msg{position:fixed;top:30%;width:100%;text-align:center;font-size:24px;font-weight:800;text-shadow:0 0 6px #000;pointer-events:none}
+#guns{position:fixed;bottom:120px;left:8px;right:8px;display:flex;gap:6px}
+#guns button{flex:1;font-size:13px;padding:8px 2px;background:#000a}
+#guns button.on{background:#2ff3ff;color:#000}
+#actions{position:fixed;bottom:16px;left:8px;right:8px;display:flex;gap:8px;align-items:flex-end}
+#actions button{flex:1;background:#000a;font-size:13px;height:60px;padding:4px}
+#actions #fire{flex:1.6;height:92px;background:#e0245e;border-color:#fff;font-size:22px;font-weight:800}
+#flash{position:fixed;inset:0;pointer-events:none;background:red;opacity:0;transition:opacity .25s}
+</style>
+</head>
+<body>
+<video id="cam" playsinline autoplay muted></video>
+<canvas id="fx"></canvas>
+<div id="flash"></div>
+
+<div id="menu">
+  <h1>ZAPTAG AR</h1>
+  <button id="solo">Solo: drone hunt</button>
+  <button id="host">Create room</button>
+  <input id="code" maxlength="5" placeholder="ROOM ID">
+  <button id="join">Join friend</button>
+  <p id="status">Play in a clear, safe space. Never aim at strangers.</p>
+</div>
+
+<div id="hud">
+  <div class="bar" id="top">
+    <div id="info"></div>
+    <div class="meter"><i id="hpbar" style="background:#3dff7a"></i></div>
+    <div class="meter"><i id="shbar" style="background:#2ff3ff"></i></div>
+    <div id="vs"></div>
+  </div>
+  <div id="msg"></div>
+  <div id="guns"></div>
+  <div id="actions">
+    <button id="shield">SHIELD</button>
+    <button id="med">MEDKIT</button>
+    <button id="fire">FIRE</button>
+    <button id="nade">GRENADE</button>
+    <button id="cal">LOCK<br>COLOUR</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const GUNS = [
+  {name:'Blaster', dmg:12, rate:300,  mag:12, reload:1200, aim:.05, col:'#2ff3ff', tone:700},
+  {name:'Rifle',   dmg:7,  rate:110,  mag:30, reload:1800, aim:.04, col:'#ffe14d', tone:420, auto:true},
+  {name:'Shotgun', dmg:30, rate:800,  mag:6,  reload:2200, aim:.14, col:'#ff8a2f', tone:160},
+  {name:'Sniper',  dmg:55, rate:1400, mag:4,  reload:2600, aim:.015,col:'#c86bff', tone:1100, zoom:2}
+];
+let gun = 0, ammo = GUNS.map(g => g.mag), reloading = false, lastShot = 0, holding = null;
+let hp = 100, shield = 0, meds = 2, nades = 3, shieldReady = 0, score = 0, foe = 0, dead = false;
+let peer, conn, solo = false, running = false, target = null, audio;
+let drones = [], beams = [], yaw = 0, pitch = 0, hasSensor = false;
+
+const video = $('cam'), fx = $('fx'), ctx = fx.getContext('2d');
+const probe = document.createElement('canvas'), pctx = probe.getContext('2d', {willReadFrequently:true});
+
+function say(t, ms = 1500) { $('msg').textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => $('msg').textContent = '', ms); }
+function beep(freq, len = .12) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = 'sawtooth'; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(60, t + len);
+  g.gain.setValueAtTime(.2, t); g.gain.exponentialRampToValueAtTime(.001, t + len);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + len);
+}
+function buzz(ms) { if (navigator.vibrate) navigator.vibrate(ms); }
+function send(m) { if (conn && conn.open) conn.send(m); }
+
+function ui() {
+  const g = GUNS[gun];
+  $('info').textContent = `HP ${hp}  |  ${g.name} ${reloading ? 'reloading…' : ammo[gun] + '/' + g.mag}  |  Score ${score}${solo ? '' : ' - ' + foe}`;
+  $('hpbar').style.width = hp + '%';
+  $('shbar').style.width = (Date.now() < shield ? 100 : 0) + '%';
+  $('med').textContent = `MEDKIT ${meds}`;
+  $('nade').textContent = `GRENADE ${nades}`;
+  [...$('guns').children].forEach((b, i) => b.classList.toggle('on', i === gun));
+}
+
+/* ---------- start / network ---------- */
+async function start() {
+  if (running) return;
+  running = true;
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}, audio:false});
+  } catch (e) { say('Camera blocked: allow it and reopen', 0); }
+  if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  }
+  addEventListener('deviceorientation', orient);
+  $('menu').style.display = 'none'; $('hud').style.display = 'block';
+  $('cal').style.display = solo ? 'none' : '';
+  if (solo) { spawn(); spawn(); spawn(); say('Shoot the drones. Turn around to find them!', 3000); }
+  else say('Aim at your friend\'s bright marker and tap LOCK COLOUR', 6000);
+  ui(); requestAnimationFrame(loop);
+}
+
+function wire(c) {
+  conn = c;
+  c.on('open', start);
+  c.on('data', onData);
+  c.on('close', () => say('Friend disconnected', 0));
+}
+function needPeer() {
+  if (window.Peer) return true;
+  $('status').textContent = 'Multiplayer needs internet. Reconnect and reopen the game.';
+  return false;
+}
+$('solo').onclick = () => { solo = true; start(); };
+$('host').onclick = () => {
+  if (!needPeer()) return;
+  if (peer) peer.destroy();
+  const id = Array.from({length:5}, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random() * 32 | 0]).join('');
+  peer = new Peer('zaptag-v1-' + id);
+  $('status').textContent = 'Connecting…';
+  peer.on('open', () => $('status').textContent = `Room ID: ${id}  Send it to your friend and wait here.`);
+  peer.on('connection', c => { if (conn && conn.open) c.close(); else wire(c); });
+  peer.on('error', e => $('status').textContent = 'Error: ' + e.type + '. Try again.');
+};
+$('join').onclick = () => {
+  if (!needPeer()) return;
+  const id = $('code').value.trim().toUpperCase();
+  if (id.length !== 5) return $('status').textContent = 'Enter the 5-character room ID';
+  if (peer) peer.destroy();
+  peer = new Peer();
+  $('status').textContent = 'Joining…';
+  peer.on('open', () => wire(peer.connect('zaptag-v1-' + id, {reliable:true})));
+  peer.on('error', e => $('status').textContent = 'Could not join (' + e.type + ')');
+};
+
+function onData(m) {
+  if (m.t === 'hit') hurt(m.dmg);
+  if (m.t === 'state') $('vs').textContent = `Friend HP ${m.hp}`;
+  if (m.t === 'down') { score++; say(score >= 5 ? 'YOU WIN THE MATCH!' : 'You tagged your friend!', 2500); if (score >= 5) { send({t:'over'}); newMatch(); } ui(); }
+  if (m.t === 'over') { say('Your friend won the match', 3000); newMatch(); }
+}
+function newMatch() { score = 0; foe = 0; meds = 2; nades = 3; ui(); }
+
+/* ---------- health ---------- */
+function hurt(d) {
+  if (dead) return;
+  if (Date.now() < shield) return say('Shield blocked it!', 700);
+  hp = Math.max(0, hp - d); buzz(150); beep(90, .25);
+  $('flash').style.opacity = .5; setTimeout(() => $('flash').style.opacity = 0, 150);
+  if (hp === 0) {
+    dead = true; holding && clearInterval(holding);
+    if (!solo) { foe++; send({t:'down'}); }
+    say('You are down! Respawning…', 3000);
+    setTimeout(() => { hp = 100; dead = false; ammo = GUNS.map(g => g.mag); meds = 2; nades = 3; if (solo) score = 0; send({t:'state', hp}); ui(); }, 3000);
+  }
+  send({t:'state', hp}); ui();
+}
+
+/* ---------- colour detection ---------- */
+function hsv(r, g, b) {
+  const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+  let h = 0;
+  if (d) h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, max ? d / max : 0, max / 255];
+}
+/* pixels from the middle of what is on screen; size = fraction of screen width */
+function centre(size) {
+  if (!video.videoWidth) return null;
+  const cover = Math.max(innerWidth / video.videoWidth, innerHeight / video.videoHeight) * (GUNS[gun].zoom || 1);
+  const s = Math.max(4, innerWidth * size / cover);
+  probe.width = probe.height = 40;
+  pctx.drawImage(video, (video.videoWidth - s) / 2, (video.videoHeight - s) / 2, s, s, 0, 0, 40, 40);
+  return pctx.getImageData(0, 0, 40, 40).data;
+}
+function seesFriend(size) {
+  const d = centre(size);
+  if (!d || target === null) return false;
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const [h, s, v] = hsv(d[i], d[i+1], d[i+2]);
+    const diff = Math.abs(h - target);
+    if (Math.min(diff, 360 - diff) < 18 && s > .45 && v > .25) n++;
+  }
+  return n > 1600 * .08;
+}
+$('cal').onclick = () => {
+  const d = centre(.05);
+  if (!d) return say('Camera not ready');
+  let x = 0, y = 0, n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const [h, s, v] = hsv(d[i], d[i+1], d[i+2]);
+    if (s > .45 && v > .25) { x += Math.cos(h * Math.PI / 180); y += Math.sin(h * Math.PI / 180); n++; }
+  }
+  if (n < 800) return say('Too dull. Use bright pink, green or blue', 2500);
+  target = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  say('Colour locked. Fight!');
+};
+
+/* ---------- drones ---------- */
+function orient(e) {
+  if (e.alpha === null) return;
+  const k = Math.PI / 180, a = e.alpha * k, b = e.beta * k, g = e.gamma * k;
+  const x = -(Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g));
+  const y = -(Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g));
+  const z = -(Math.cos(b) * Math.cos(g));
+  yaw = Math.atan2(x, y); pitch = Math.asin(Math.max(-1, Math.min(1, z)));
+  hasSensor = true;
+}
+let drag = null;
+fx.addEventListener('pointerdown', e => drag = [e.clientX, e.clientY]);
+addEventListener('pointerup', () => drag = null);
+fx.addEventListener('pointermove', e => {
+  if (!drag || hasSensor) return;
+  yaw -= (e.clientX - drag[0]) / 300; pitch += (e.clientY - drag[1]) / 300;
+  drag = [e.clientX, e.clientY];
+});
+function spawn() {
+  drones.push({yaw: yaw + (Math.random() - .5) * 3, pitch: pitch + (Math.random() - .5) * .6, hp: 40,
+    v: (Math.random() - .5) * .006, next: Date.now() + 3000 + Math.random() * 3000});
+}
+function place(d) {
+  const dy = Math.atan2(Math.sin(d.yaw - yaw), Math.cos(d.yaw - yaw));
+  const f = innerWidth * 1.2 * (GUNS[gun].zoom || 1);
+  if (Math.abs(dy) > 1.2) return null;
+  return {x: innerWidth / 2 + Math.tan(dy) * f, y: innerHeight / 2 - Math.tan(d.pitch - pitch) * f, r: 34 * (GUNS[gun].zoom || 1)};
+}
+function hitDrones(dmg, radius) {
+  let hit = false;
+  for (const d of [...drones]) {
+    const p = place(d);
+    if (!p || Math.hypot(p.x - innerWidth / 2, p.y - innerHeight / 2) > p.r + radius) continue;
+    d.hp -= dmg; hit = true;
+    if (d.hp <= 0) { drones.splice(drones.indexOf(d), 1); score++; beep(1400, .3); setTimeout(spawn, 1500); }
+  }
+  return hit;
+}
+
+/* ---------- weapons ---------- */
+function shoot() {
+  const g = GUNS[gun], now = Date.now();
+  if (dead || reloading || now - lastShot < g.rate) return;
+  if (!ammo[gun]) return reload();
+  lastShot = now; ammo[gun]--; beep(g.tone); buzz(30);
+  beams.push({t:now, col:g.col});
+  const hit = solo ? hitDrones(g.dmg, innerWidth * g.aim) : seesFriend(g.aim);
+  if (hit) { say('HIT!', 350); if (!solo) send({t:'hit', dmg:g.dmg}); }
+  if (!ammo[gun]) reload();
+  ui();
+}
+function reload() {
+  if (reloading) return;
+  const i = gun; reloading = true; ui();
+  setTimeout(() => { ammo[i] = GUNS[i].mag; reloading = false; ui(); }, GUNS[i].reload);
+}
+function setZoom() { video.style.transform = `scale(${GUNS[gun].zoom || 1})`; }
+GUNS.forEach((g, i) => {
+  const b = document.createElement('button');
+  b.textContent = g.name;
+  b.onclick = () => { if (reloading) return; gun = i; setZoom(); ui(); };
+  $('guns').appendChild(b);
+});
+$('fire').addEventListener('pointerdown', e => {
+  e.preventDefault(); clearInterval(holding); shoot();
+  if (GUNS[gun].auto) holding = setInterval(shoot, GUNS[gun].rate);
+});
+['pointerup', 'pointercancel', 'blur'].forEach(n => addEventListener(n, () => clearInterval(holding)));
+$('shield').onclick = () => {
+  if (Date.now() < shieldReady) return say('Shield recharging');
+  shield = Date.now() + 4000; shieldReady = Date.now() + 15000; say('Shield up'); ui(); setTimeout(ui, 4100);
+};
+$('med').onclick = () => {
+  if (!meds || hp === 100 || dead) return;
+  meds--; hp = Math.min(100, hp + 40); send({t:'state', hp}); ui();
+};
+$('nade').onclick = () => {
+  if (!nades || dead) return;
+  nades--; say('Grenade out!', 800); ui();
+  setTimeout(() => {
+    beep(120, .6); buzz(200);
+    const hit = solo ? hitDrones(100, innerWidth * .4) : seesFriend(.6);
+    if (hit) { say('BOOM! Hit'); if (!solo) send({t:'hit', dmg:40}); }
+  }, 900);
+};
+
+/* ---------- draw ---------- */
+function loop() {
+  if (fx.width !== innerWidth || fx.height !== innerHeight) { fx.width = innerWidth; fx.height = innerHeight; }
+  const w = fx.width, h = fx.height, now = Date.now();
+  ctx.clearRect(0, 0, w, h);
+  for (const d of drones) {
+    d.yaw += d.v; d.pitch += Math.sin(now / 600 + d.v * 1000) * .0015;
+    if (now > d.next) { d.next = now + 4000 + Math.random() * 3000; hurt(6); }
+    const p = place(d);
+    if (!p) continue;
+    ctx.strokeStyle = '#ff3d7f'; ctx.fillStyle = '#20102bcc'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r, p.r * .55, 0, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffe14d'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * .2, 0, 7); ctx.fill();
+    ctx.fillStyle = '#3dff7a'; ctx.fillRect(p.x - p.r, p.y - p.r, p.r * 2 * d.hp / 40, 5);
+  }
+  beams = beams.filter(b => now - b.t < 100);
+  for (const b of beams) {
+    ctx.strokeStyle = b.col; ctx.lineWidth = 6; ctx.beginPath();
+    ctx.moveTo(w * .8, h * .75); ctx.lineTo(w / 2, h / 2); ctx.stroke();
+  }
+  ctx.strokeStyle = GUNS[gun].col; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(w / 2, h / 2, Math.max(6, w * GUNS[gun].aim / 2), 0, 7);
+  ctx.moveTo(w / 2 - 20, h / 2); ctx.lineTo(w / 2 + 20, h / 2);
+  ctx.moveTo(w / 2, h / 2 - 20); ctx.lineTo(w / 2, h / 2 + 20); ctx.stroke();
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
